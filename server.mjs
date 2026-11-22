@@ -1,0 +1,141 @@
+import { createServer } from 'node:http';
+import { randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { networkInterfaces } from 'node:os';
+
+const root = dirname(fileURLToPath(import.meta.url));
+const pass = process.env.HUM_PASSWORD;
+const videosKey = process.env.YOUTUBE_API_KEY;
+const configuredGuestLink = process.env.HUM_SPECTATOR_URL;
+const port = Number(process.env.PORT || 8787);
+if (!pass || pass.length < 16) throw new Error('Set HUM_PASSWORD to at least 16 characters.');
+const guestLink = configuredGuestLink ? URL.parse(configuredGuestLink) : null;
+if (configuredGuestLink && (!guestLink || !['http:', 'https:'].includes(guestLink.protocol) ||
+  guestLink.username || guestLink.password || guestLink.pathname !== '/' || guestLink.search || guestLink.hash)) {
+  throw new Error('Set HUM_SPECTATOR_URL to an address such as https://your-domain.example.');
+}
+const assets = new Map([
+  ['/', ['guest.html', 'text/html']], ['/go', ['go.html', 'text/html']],
+  ['/app.js', ['app.js', 'text/javascript']], ['/style.css', ['style.css', 'text/css']],
+  ['/hum.webmanifest', ['hum.webmanifest', 'application/manifest+json']],
+  ['/icon.svg', ['icon.svg', 'image/svg+xml']], ['/sw.js', ['sw.js', 'text/javascript']],
+]);
+let live;
+const lifetime = 20 * 60_000;
+
+function matches(value) {
+  const actual = Buffer.from(value ?? '');
+  const expected = Buffer.from(`Bearer ${pass}`);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+async function body(req) {
+  let raw = '';
+  for await (const chunk of req) {
+    raw += chunk;
+    if (raw.length > 2048) throw new Error('Request is too large.');
+  }
+  return JSON.parse(raw || '{}');
+}
+
+async function findVideo(song) {
+  if (!videosKey) throw new Error('Set YOUTUBE_API_KEY on the server to search for songs.');
+  const query = new URLSearchParams({ part: 'snippet', q: song, type: 'video', order: 'relevance', maxResults: '1', key: videosKey });
+  const response = await fetch(`https://www.googleapis.com/youtube/v3/search?${query}`, { signal: AbortSignal.timeout(8000) });
+  if (!response.ok) throw new Error('YouTube search is unavailable. Check the API key and quota.');
+  const video = (await response.json()).items?.[0];
+  if (!/^[\w-]{11}$/.test(video?.id?.videoId ?? '')) throw new Error('No video found. Try adding the artist.');
+  return video.id.videoId;
+}
+
+export async function handleRequest(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const route = url.pathname;
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  const reply = (status, data) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(data));
+  };
+  try {
+    if (req.method === 'GET' && assets.has(route)) {
+      const [file, type] = assets.get(route);
+      res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8` });
+      return res.end(await readFile(join(root, 'public', file)));
+    }
+    if (route.startsWith('/api/control/') && !matches(req.headers.authorization)) return reply(401, { error: 'Enter the performer passphrase.' });
+    if (live?.expires <= Date.now()) live = undefined;
+    if (route === '/api/control/new' && req.method === 'POST') {
+      live = { guests: new Map(), expires: Date.now() + lifetime };
+      return reply(200, {});
+    }
+    if (route === '/api/control/status' && req.method === 'GET') {
+      const guests = live ? [...live.guests.values()].filter(guest => Date.now() - guest.seen < 6000) : [];
+      const localLinks = Object.values(networkInterfaces()).flat()
+        .filter(address => address.family === 'IPv4' && !address.internal)
+        .map(address => `http://${address.address}${port === 80 ? '' : `:${port}`}`);
+      return reply(200, { active: Boolean(live), count: guests.length, locked: Boolean(live?.locked), online: guests.includes(live?.locked), sent: Boolean(live?.video), guestOrigin: guestLink?.origin, localLinks });
+    }
+    if (route === '/api/guest/join' && req.method === 'POST') {
+      if (!live || live.locked || live.guests.size >= 50) return reply(200, {});
+      let code;
+      do { code = String(randomInt(100, 1000)); } while ([...live.guests.values()].some(guest => guest.code === code));
+      const ticket = randomUUID();
+      live.guests.set(ticket, { code, seen: Date.now() });
+      return reply(200, { ticket, code });
+    }
+    if (route === '/api/guest/status' && req.method === 'GET') {
+      const guest = live?.guests.get(req.headers.authorization);
+      if (!guest) return reply(200, { expired: true });
+      guest.seen = Date.now();
+      const paired = live.locked === guest;
+      return reply(200, { paired, video: paired ? live.video : undefined });
+    }
+    if (route === '/api/control/lock' && req.method === 'POST') {
+      const { code } = await body(req);
+      if (!live || live.locked) return reply(409, { error: 'Start a new performance to pair another phone.' });
+      const guest = [...live.guests.values()].find(entry => entry.code === code && Date.now() - entry.seen < 6000);
+      if (!guest) return reply(409, { error: 'That code is unavailable. Keep the spectator page open.' });
+      live.locked = guest;
+      return reply(200, {});
+    }
+    if (route === '/api/control/save' && req.method === 'POST') {
+      const { song, videoUrl } = await body(req);
+      const session = live;
+      if (!session?.locked || session.video || session.saving) return reply(409, { error: 'Pair a spectator for a new reveal first.' });
+      const title = typeof song === 'string' ? song.trim() : '';
+      if (!title || title.length > 160) return reply(400, { error: 'Enter a song title up to 160 characters.' });
+      session.saving = true;
+      try {
+        let video;
+        if (videoUrl) {
+          const link = URL.parse(videoUrl);
+          if (link?.protocol === 'https:' && ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(link.hostname) && link.pathname === '/watch') video = link.searchParams.get('v');
+          if (link?.protocol === 'https:' && link.hostname === 'youtu.be') video = link.pathname.slice(1);
+          if (!/^[\w-]{11}$/.test(video ?? '')) return reply(400, { error: 'Enter a valid YouTube video link.' });
+        } else {
+          video = await findVideo(title);
+        }
+        if (live !== session || session.expires <= Date.now()) return reply(409, { error: 'This performance ended during the search.' });
+        session.video = video;
+        return reply(200, {});
+      } finally {
+        session.saving = false;
+      }
+    }
+    return reply(404, { error: 'Page unavailable.' });
+  } catch (error) {
+    return reply(400, { error: error instanceof SyntaxError ? 'Invalid request.' : error.message });
+  }
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const server = createServer(handleRequest);
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`Hum is running on port ${server.address().port}.`);
+  });
+}

@@ -1,0 +1,10 @@
+{
+  "name": "hum-song-reveal",
+  "version": "1.0.0",
+  "private": true,
+  "engines": { "node": ">=22.15" },
+  "scripts": {
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check public/app.js && node --check public/sw.js"
+  }
+}
