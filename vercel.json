@@ -11,7 +11,7 @@
     ]
   }],
   "rewrites": [
-    { "source": "/", "destination": "/guest.html" },
+    { "source": "/watch", "destination": "/guest.html" },
     { "source": "/go", "destination": "/go.html" },
     { "source": "/api/:group/:action", "destination": "/api/hum?group=:group&action=:action" }
   ]

@@ -2,8 +2,7 @@ const url = process.env.UPSTASH_REDIS_REST_URL;
 const token = process.env.UPSTASH_REDIS_REST_TOKEN;
 const hosted = process.env.VERCEL === '1';
 export const shared = Boolean(url || token || hosted);
-const key = `hum:${process.env.VERCEL_ENV || 'local'}:performance`;
-let memory = null;
+const memory = new Map();
 
 const compareAndSet = `
 local previous = redis.call('GET', KEYS[1]) or ''
@@ -26,9 +25,18 @@ async function redis(command) {
   }
 }
 
-export async function session(update) {
+export async function session(code, update) {
+  const key = `hum:${process.env.VERCEL_ENV || 'local'}:room:${code}`;
+  if (!shared) {
+    for (const [room, value] of memory) {
+      if (value.expires <= Date.now()) memory.delete(room);
+    }
+    const { result, next } = update(memory.get(key), Date.now());
+    if (next) memory.set(key, next);
+    return result;
+  }
   for (let attempt = 0; attempt < 10; attempt++) {
-    const previous = shared ? await redis(['GET', key]) : memory;
+    const previous = await redis(['GET', key]);
     const now = Date.now();
     const decoded = previous ? JSON.parse(previous) : null;
     const current = decoded?.expires > now ? decoded : null;
@@ -37,10 +45,6 @@ export async function session(update) {
     const ttl = next.expires - Date.now();
     if (ttl <= 0) continue;
     const value = JSON.stringify(next);
-    if (!shared) {
-      memory = value;
-      return result;
-    }
     if (await redis(['EVAL', compareAndSet, '1', key, previous ?? '', value, String(ttl)])) return result;
   }
   throw new Error('The performance changed. Please try again.');

@@ -2,7 +2,7 @@
   "name": "Hum Performer",
   "short_name": "Hum",
   "id": "/go",
-  "start_url": "/go",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#131522",
