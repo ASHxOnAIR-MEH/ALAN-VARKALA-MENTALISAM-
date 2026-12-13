@@ -86,15 +86,24 @@ if (document.body.dataset.side === 'performer') {
   });
   bind($('new'), async () => {
     if (revealPending) return;
-    const created = await api('control/new', { data: {} });
+    $('new').hidden = true;
+    message('Getting your code…');
+    let created;
+    try {
+      created = await api('control/new', { data: {} });
+    } catch (error) {
+      $('new').hidden = false;
+      throw error;
+    }
     room = created;
     errorUntil = 0;
     $('reveal').reset();
     $('reveal').hidden = true;
     $('code').textContent = room.code;
     $('room').hidden = false;
+    $('spectatorAddress').hidden = true;
     showAddress({});
-    message('Waiting for a spectator to enter the code.');
+    message('');
     watch(async () => {
       if (room !== created) return false;
       if (revealPending || Date.now() < errorUntil) return true;
@@ -107,15 +116,18 @@ if (document.body.dataset.side === 'performer') {
         room = undefined;
         $('room').hidden = true;
         $('reveal').hidden = true;
+        $('new').hidden = false;
         message(error.message);
         return false;
       }
       if (room !== created) return false;
       showAddress(state);
+      $('spectatorAddress').hidden = !state.joined;
+      $('new').hidden = !state.sent;
       $('reveal').hidden = !state.joined || state.sent;
       message(state.sent ? 'Reveal sent. YouTube may ask the spectator to tap Play.' :
         state.online ? 'Spectator connected.' : state.joined ? 'Spectator page is reconnecting.' :
-        'Waiting for a spectator to enter the code.');
+        '');
       return !state.sent;
     });
   });

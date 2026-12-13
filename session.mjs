@@ -11,7 +11,10 @@ redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
 return 1`;
 
 async function redis(command) {
-  if (!url || !token) throw new Error('Set the Upstash Redis REST URL and token on the host.');
+  if (!url || !token) {
+    console.error('Hum needs UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in the hosting environment.');
+    throw new Error('Hum cannot create or join a performance right now.');
+  }
   try {
     const response = await fetch(url, {
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
