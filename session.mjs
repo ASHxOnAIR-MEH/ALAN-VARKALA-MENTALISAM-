@@ -1,7 +1,10 @@
-const url = process.env.UPSTASH_REDIS_REST_URL;
-const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+const upstashUrl = process.env.UPSTASH_REDIS_REST_URL;
+const upstashToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+const useUpstashNames = Boolean(upstashUrl && upstashToken);
+const url = useUpstashNames ? upstashUrl : process.env.KV_REST_API_URL;
+const token = useUpstashNames ? upstashToken : process.env.KV_REST_API_TOKEN;
 const hosted = process.env.VERCEL === '1';
-export const shared = Boolean(url || token || hosted);
+export const shared = Boolean(url || token || upstashUrl || upstashToken || hosted);
 const memory = new Map();
 
 const compareAndSet = `
@@ -12,7 +15,7 @@ return 1`;
 
 async function redis(command) {
   if (!url || !token) {
-    console.error('Hum needs UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in the hosting environment.');
+    console.error('Hum needs a complete pair of Upstash or Vercel Redis REST credentials.');
     throw new Error('Hum cannot create or join a performance right now.');
   }
   try {
