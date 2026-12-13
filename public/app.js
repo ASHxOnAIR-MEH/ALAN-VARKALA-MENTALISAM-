@@ -53,8 +53,8 @@ if (document.body.dataset.side === 'guest') {
         const link = $('video');
         link.href = 'https://www.youtube.com/watch?v=' + state.video;
         link.hidden = false;
-        message('Your song is ready.');
-        location.assign(link.href);
+        message('Your song is ready. If YouTube doesn’t open, tap the link below.');
+        try { location.assign(link.href); } catch { /* The visible link can open the video. */ }
         return false;
       }
       message('Connected. Keep this page open.');
@@ -135,6 +135,7 @@ if (document.body.dataset.side === 'performer') {
     if (!room) return;
     revealPending = true;
     $('new').disabled = true;
+    message('Sending reveal…');
     try {
       const fields = Object.fromEntries(new FormData($('reveal')));
       await api('control/save', { auth: room.secret, data: { ...fields, code: room.code } });

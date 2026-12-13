@@ -121,14 +121,17 @@ export async function handleRequest(req, res) {
         if (!status.joined || status.sent) return reply(409, { error: 'A spectator must join before you can reveal.' });
         const { song, videoUrl } = data;
         const title = typeof song === 'string' ? song.trim() : '';
-        if (!title || title.length > 160) return reply(400, { error: 'Enter a song title up to 160 characters.' });
+        const suppliedLink = typeof videoUrl === 'string' ? videoUrl.trim() : '';
         let video;
-        if (videoUrl) {
-          const link = URL.parse(videoUrl);
-          if (link?.protocol === 'https:' && ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(link.hostname) && link.pathname === '/watch') video = link.searchParams.get('v');
-          if (link?.protocol === 'https:' && link.hostname === 'youtu.be') video = link.pathname.slice(1);
-          if (!/^[\w-]{11}$/.test(video ?? '')) return reply(400, { error: 'Enter a valid YouTube video link.' });
+        if (suppliedLink) {
+          const link = URL.parse(/^https?:\/\//i.test(suppliedLink) ? suppliedLink : `https://${suppliedLink}`);
+          if (link?.protocol === 'https:' && ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'].includes(link.hostname)) {
+            video = link.pathname === '/watch' ? link.searchParams.get('v') : link.pathname.match(/^\/(?:shorts|live|embed)\/([\w-]{11})\/?$/)?.[1];
+          }
+          if (link?.protocol === 'https:' && link.hostname === 'youtu.be') video = link.pathname.match(/^\/([\w-]{11})\/?$/)?.[1];
+          if (!/^[\w-]{11}$/.test(video ?? '')) return reply(400, { error: 'Paste a link to a specific YouTube video.' });
         } else {
+          if (!title || title.length > 160) return reply(400, { error: 'Enter a song title or paste a YouTube video link.' });
           video = await findVideo(title);
         }
         const saved = await session(code, live => matches(secret, live?.secret) && !live.video
