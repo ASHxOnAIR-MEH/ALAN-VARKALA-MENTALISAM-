@@ -5,12 +5,13 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { networkInterfaces } from 'node:os';
 
+import { session, shared } from './session.mjs';
+
 const root = dirname(fileURLToPath(import.meta.url));
 const pass = process.env.HUM_PASSWORD;
 const videosKey = process.env.YOUTUBE_API_KEY;
 const configuredGuestLink = process.env.HUM_SPECTATOR_URL;
 const port = Number(process.env.PORT || 8787);
-if (!pass || pass.length < 16) throw new Error('Set HUM_PASSWORD to at least 16 characters.');
 const guestLink = configuredGuestLink ? URL.parse(configuredGuestLink) : null;
 if (configuredGuestLink && (!guestLink || !['http:', 'https:'].includes(guestLink.protocol) ||
   guestLink.username || guestLink.password || guestLink.pathname !== '/' || guestLink.search || guestLink.hash)) {
@@ -21,8 +22,8 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript']], ['/style.css', ['style.css', 'text/css']],
   ['/hum.webmanifest', ['hum.webmanifest', 'application/manifest+json']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']], ['/sw.js', ['sw.js', 'text/javascript']],
+  ['/icon-192.png', ['icon-192.png', 'image/png']], ['/icon-512.png', ['icon-512.png', 'image/png']],
 ]);
-let live;
 const lifetime = 20 * 60_000;
 
 function matches(value) {
@@ -32,6 +33,11 @@ function matches(value) {
 }
 
 async function body(req) {
+  if (req.body !== undefined) {
+    const raw = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    if (!raw || Buffer.byteLength(raw) > 2048) throw new Error('Invalid request size.');
+    return JSON.parse(raw);
+  }
   let raw = '';
   for await (const chunk of req) {
     raw += chunk;
@@ -52,7 +58,9 @@ async function findVideo(song) {
 
 export async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://localhost');
-  const route = url.pathname;
+  const route = url.pathname === '/api/hum'
+    ? '/api/' + (req.query?.group ?? url.searchParams.get('group')) + '/' + (req.query?.action ?? url.searchParams.get('action'))
+    : url.pathname;
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -67,65 +75,78 @@ export async function handleRequest(req, res) {
       res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8` });
       return res.end(await readFile(join(root, 'public', file)));
     }
-    if (route.startsWith('/api/control/') && !matches(req.headers.authorization)) return reply(401, { error: 'Enter the performer passphrase.' });
-    if (live?.expires <= Date.now()) live = undefined;
+    if (route.startsWith('/api/control/')) {
+      if (!pass || pass.length < 16) return reply(503, { error: 'Set HUM_PASSWORD to at least 16 characters on the host.' });
+      if (!matches(req.headers.authorization)) return reply(401, { error: 'Enter the performer passphrase.' });
+    }
     if (route === '/api/control/new' && req.method === 'POST') {
-      live = { guests: new Map(), expires: Date.now() + lifetime };
+      await session((_, now) => ({ next: { id: randomUUID(), guests: {}, expires: now + lifetime } }));
       return reply(200, {});
     }
     if (route === '/api/control/status' && req.method === 'GET') {
-      const guests = live ? [...live.guests.values()].filter(guest => Date.now() - guest.seen < 6000) : [];
-      const localLinks = Object.values(networkInterfaces()).flat()
+      const result = await session((live, now) => {
+        const guests = Object.entries(live?.guests ?? {}).filter(([, guest]) => now - guest.seen < 6000);
+        return { result: { active: Boolean(live), count: guests.length, locked: Boolean(live?.locked),
+          online: guests.some(([ticket]) => ticket === live.locked), sent: Boolean(live?.video) } };
+      });
+      const localLinks = shared ? [] : Object.values(networkInterfaces()).flat()
         .filter(address => address.family === 'IPv4' && !address.internal)
         .map(address => `http://${address.address}${port === 80 ? '' : `:${port}`}`);
-      return reply(200, { active: Boolean(live), count: guests.length, locked: Boolean(live?.locked), online: guests.includes(live?.locked), sent: Boolean(live?.video), guestOrigin: guestLink?.origin, localLinks });
+      return reply(200, { ...result, guestOrigin: guestLink?.origin, localLinks });
     }
     if (route === '/api/guest/join' && req.method === 'POST') {
-      if (!live || live.locked || live.guests.size >= 50) return reply(200, {});
-      let code;
-      do { code = String(randomInt(100, 1000)); } while ([...live.guests.values()].some(guest => guest.code === code));
-      const ticket = randomUUID();
-      live.guests.set(ticket, { code, seen: Date.now() });
-      return reply(200, { ticket, code });
+      const result = await session((live, now) => {
+        if (!live || live.locked) return { result: {} };
+        const guests = Object.fromEntries(Object.entries(live.guests).filter(([, guest]) => now - guest.seen < 30_000));
+        if (Object.keys(guests).length >= 50) return { result: {} };
+        let code;
+        do { code = String(randomInt(100, 1000)); } while (Object.values(guests).some(guest => guest.code === code));
+        const ticket = randomUUID();
+        guests[ticket] = { code, seen: now };
+        return { next: { ...live, guests }, result: { ticket, code } };
+      });
+      return reply(200, result);
     }
     if (route === '/api/guest/status' && req.method === 'GET') {
-      const guest = live?.guests.get(req.headers.authorization);
-      if (!guest) return reply(200, { expired: true });
-      guest.seen = Date.now();
-      const paired = live.locked === guest;
-      return reply(200, { paired, video: paired ? live.video : undefined });
+      const ticket = req.headers.authorization;
+      const result = await session((live, now) => {
+        if (!live || !Object.hasOwn(live.guests, ticket)) return { result: { expired: true } };
+        const guest = live.guests[ticket];
+        const paired = live.locked === ticket;
+        const next = now - guest.seen >= 2500 ? { ...live, guests: { ...live.guests, [ticket]: { ...guest, seen: now } } } : undefined;
+        return { next, result: { paired, video: paired ? live.video : undefined } };
+      });
+      return reply(200, result);
     }
     if (route === '/api/control/lock' && req.method === 'POST') {
       const { code } = await body(req);
-      if (!live || live.locked) return reply(409, { error: 'Start a new performance to pair another phone.' });
-      const guest = [...live.guests.values()].find(entry => entry.code === code && Date.now() - entry.seen < 6000);
-      if (!guest) return reply(409, { error: 'That code is unavailable. Keep the spectator page open.' });
-      live.locked = guest;
-      return reply(200, {});
+      const error = await session((live, now) => {
+        if (!live || live.locked) return { result: 'Start a new performance to pair another phone.' };
+        const found = Object.entries(live.guests).find(([, guest]) => guest.code === code && now - guest.seen < 6000);
+        if (!found) return { result: 'That code is unavailable. Keep the spectator page open.' };
+        return { next: { ...live, locked: found[0] } };
+      });
+      return error ? reply(409, { error }) : reply(200, {});
     }
     if (route === '/api/control/save' && req.method === 'POST') {
       const { song, videoUrl } = await body(req);
-      const session = live;
-      if (!session?.locked || session.video || session.saving) return reply(409, { error: 'Pair a spectator for a new reveal first.' });
       const title = typeof song === 'string' ? song.trim() : '';
       if (!title || title.length > 160) return reply(400, { error: 'Enter a song title up to 160 characters.' });
-      session.saving = true;
-      try {
-        let video;
-        if (videoUrl) {
-          const link = URL.parse(videoUrl);
-          if (link?.protocol === 'https:' && ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(link.hostname) && link.pathname === '/watch') video = link.searchParams.get('v');
-          if (link?.protocol === 'https:' && link.hostname === 'youtu.be') video = link.pathname.slice(1);
-          if (!/^[\w-]{11}$/.test(video ?? '')) return reply(400, { error: 'Enter a valid YouTube video link.' });
-        } else {
-          video = await findVideo(title);
-        }
-        if (live !== session || session.expires <= Date.now()) return reply(409, { error: 'This performance ended during the search.' });
-        session.video = video;
-        return reply(200, {});
-      } finally {
-        session.saving = false;
+      const id = await session(live => ({ result: live?.locked && !live.video ? live.id : null }));
+      if (!id) return reply(409, { error: 'Pair a spectator for a new reveal first.' });
+      let video;
+      if (videoUrl) {
+        const link = URL.parse(videoUrl);
+        if (link?.protocol === 'https:' && ['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(link.hostname) && link.pathname === '/watch') video = link.searchParams.get('v');
+        if (link?.protocol === 'https:' && link.hostname === 'youtu.be') video = link.pathname.slice(1);
+        if (!/^[\w-]{11}$/.test(video ?? '')) return reply(400, { error: 'Enter a valid YouTube video link.' });
+      } else {
+        video = await findVideo(title);
       }
+      const saved = await session(live => live?.id === id && !live.video
+        ? { next: { ...live, video }, result: true } : { result: false });
+      if (!saved) return reply(409, { error: 'This performance changed during the search.' });
+      return reply(200, {});
     }
     return reply(404, { error: 'Page unavailable.' });
   } catch (error) {
